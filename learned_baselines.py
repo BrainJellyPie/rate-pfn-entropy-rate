@@ -1,7 +1,7 @@
 """Learned baselines trained on the same simulated sequences as Rate-PFN.
 A selector predicts which of the 17 classical estimates lies closest to h, and a regression corrects CWJ k=3 from
 ln n, ln A and the CWJ k=3 estimate. Both are evaluated on the test, development and held-out simulated sequences.
-Usage: python learned_baselines.py BANKDIR MODELDIR EVALDIR RESULTSDIR"""
+Usage: python learned_baselines.py SIMDIR MODELDIR EVALDIR RESULTSDIR"""
 import os, sys, json, pickle, numpy as np, pandas as pd
 for v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"): os.environ[v] = "1"
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
@@ -11,9 +11,9 @@ from train_models import load, design
 CWJ3 = 7          # column of CWJ k=3 among the 17 classical estimates
 
 if __name__ == "__main__":
-    BANK, MDIR, EVD, RD = sys.argv[1:5]
-    F, E, H, M = load(BANK, "train_*.npz")
-    keep = ~(np.nan_to_num(M.get("se", np.zeros(len(H))), nan=0.0) > 0.02) & (M["kind"] != "lexicon")
+    SIMDIR, MDIR, EVD, RD = sys.argv[1:5]
+    F, E, H, M = load(SIMDIR, "train_*.npz")
+    keep = ~(np.nan_to_num(M.get("se", np.zeros(len(H))), nan=0.0) > 0.02) & (M["kind"] != "compositional")
     F, E, H = F[keep], E[keep], H[keep]
     cen = pickle.load(open(os.path.join(MDIR, "ratepfn_models.pkl"), "rb"))["cen"]
     X, _ = design(F, E, cen)
@@ -36,9 +36,9 @@ if __name__ == "__main__":
     for which in ("test", "dev"):
         recs = [r for r in pickle.load(open(os.path.join(EVD, which + ".pkl"), "rb"))["recs"] if not r["skipped"]]
         F_ = np.array([r["F"] for r in recs]); E_ = np.array([r["E"] for r in recs]); A_ = np.array([r["A"] for r in recs], float); h_ = np.array([r["h"] for r in recs])
-        s, k = apply(F_, E_, A_); res[which] = dict(selector=rmse(s, h_), cwj_nA=rmse(k, h_))
-        pd.DataFrame(dict(source=[r["source"] for r in recs], n=[r["n"] for r in recs], rep=[r["rep"] for r in recs], h=h_, selector=s, cwj_nA=k)
+        s, k = apply(F_, E_, A_); res[which] = dict(selector=rmse(s, h_), cwj3_corrected=rmse(k, h_))
+        pd.DataFrame(dict(source=[r["source"] for r in recs], n=[r["n"] for r in recs], rep=[r["rep"] for r in recs], h=h_, selector=s, cwj3_corrected=k)
                      ).to_csv(os.path.join(RD, "predictions_%s_learned_baselines.csv" % which), index=False)
-    Fh, Eh, Hh, Mh = load(BANK, "heldout_5*.npz")
-    s, k = apply(Fh, Eh, Mh["A"].astype(float)); res["heldout_all"] = dict(selector=rmse(s, Hh), cwj_nA=rmse(k, Hh), n=len(Hh))
-    json.dump(res, open(os.path.join(RD, "learned_baselines.json"), "w"), indent=1); print(res)
+    Fh, Eh, Hh, Mh = load(SIMDIR, "heldout_5*.npz")
+    s, k = apply(Fh, Eh, Mh["A"].astype(float)); res["heldout_all"] = dict(selector=rmse(s, Hh), cwj3_corrected=rmse(k, Hh), n=len(Hh))
+    json.dump(res, open(os.path.join(RD, "learned_baselines.json"), "w"), indent=1)

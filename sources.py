@@ -1,9 +1,8 @@
-"""Evaluation sources with exact (or tightly bracketed) entropy rates.
+"""Evaluation sources with known entropy rates.
 
-Real-structure sources: order-k chains fitted to symbolised public corpora (text in 8 languages, Korean jamo, DNA,
-protein, source code, Bach chorales). Out-of-family sources (no member of these families is in the training prior):
-semi-Markov / renewal processes with heavy-tailed durations, chaotic maps with a generating partition (truth = Lyapunov
-exponent by Pesin's identity), zero-entropy automatic sequences, and large non-unifilar HMMs.
+Markov chains fitted to public corpora (texts, Korean jamo, DNA, proteins, source code and Bach chorales), non-unifilar hidden
+Markov models, semi-Markov and renewal processes, logistic and sine maps recorded through a generating partition, whose rate is the
+positive Lyapunov exponent, and deterministic sequences with zero entropy rate.
 """
 import numpy as np, re, zipfile, json, os, math, unicodedata, glob, importlib
 from scipy.special import zeta
@@ -11,18 +10,18 @@ import ratelib as R
 
 PD = os.environ.get("RATEPFN_DATA", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 
-# ------------------------------------------------------------------ symbolisation
+# ------------------------------------------------------------------ corpora as symbol sequences
 def letters27(text):
     t = re.sub(r"[^a-z]+", " ", text.lower()); a = np.frombuffer(t.encode("ascii"), np.uint8).astype(np.int64); return np.where(a == 32, 0, a - 96)
 
-def top_symbols(arr, top):
-    """Keep the top-1 most frequent values as their own symbols, map the rest to one 'other' symbol."""
+def top_symbols(arr, top, mark=None):
+    """Keep the top-1 most frequent values as their own symbols, map the rest to one 'other' symbol. With mark, also return the symbol of that value."""
     arr = np.asarray(arr); u, c = np.unique(arr, return_counts=True); keep = u[np.argsort(-c)[: top - 1]]
-    lut = {v: i + 1 for i, v in enumerate(keep)}; return np.array([lut.get(v, 0) for v in arr.tolist()], np.int64)
+    lut = {v: i + 1 for i, v in enumerate(keep)}; out = np.array([lut.get(v, 0) for v in arr.tolist()], np.int64); return out if mark is None else (out, lut[mark])
 
-def alpha_text(text, top=40):
+def alpha_text(text, top=40, mark=None):
     t = "".join(ch if ch.isalpha() else " " for ch in text.lower()); t = re.sub(r" +", " ", t)
-    return top_symbols(np.frombuffer(t.encode("utf-32-le"), np.uint32).astype(np.int64), top)
+    return top_symbols(np.frombuffer(t.encode("utf-32-le"), np.uint32).astype(np.int64), top, mark)
 
 def gutenberg(name):
     z = zipfile.ZipFile(PD + "/gutenberg.zip"); return z.read("gutenberg/%s.txt" % name).decode("latin-1")
@@ -34,11 +33,11 @@ def europarl(lang, maxchars=3_000_000):
         if tot > maxchars: break
     return "".join(out)
 
-def korean_jamo(top=50):
+def korean_jamo(top=50, mark=None):
     lines = open(PD + "/nsmc_ratings_test.txt", encoding="utf-8").read().split("\n")[1:]
     txt = " ".join(l.split("\t")[1] for l in lines if l.count("\t") == 2)
     d = unicodedata.normalize("NFD", txt); d = "".join(ch if 0x1100 <= ord(ch) <= 0x11FF else " " for ch in d); d = re.sub(r" +", " ", d)
-    return top_symbols(np.frombuffer(d.encode("utf-32-le"), np.uint32).astype(np.int64), top)
+    return top_symbols(np.frombuffer(d.encode("utf-32-le"), np.uint32).astype(np.int64), top, mark)
 
 def korean_syllables_text():
     lines = open(PD + "/nsmc_ratings_test.txt", encoding="utf-8").read().split("\n")[1:]
@@ -60,12 +59,12 @@ def dna(fn):
 def protein(fn):
     s = "*".join(fasta(fn)); return top_symbols(np.frombuffer(s.encode("ascii"), np.uint8).astype(np.int64), 21)
 
-def code_chars(pkg, top=60, maxbytes=4_000_000):
+def code_chars(pkg, top=60, maxbytes=4_000_000, mark=None):
     mod = importlib.import_module(pkg); root = os.path.dirname(mod.__file__); txt = []; tot = 0
     for f in sorted(glob.glob(root + "/**/*.py", recursive=True)):
         s = open(f, encoding="utf8", errors="ignore").read(); txt.append(s); tot += len(s)
         if tot > maxbytes: break
-    b = np.frombuffer("\n".join(txt).encode("utf8", errors="ignore"), np.uint8).astype(np.int64); return top_symbols(b, top)
+    b = np.frombuffer("\n".join(txt).encode("utf8", errors="ignore"), np.uint8).astype(np.int64); return top_symbols(b, top, mark)
 
 def jsb(voice, intervals=False):
     J = json.load(open(PD + "/jsb16.json")); v = []
@@ -83,7 +82,7 @@ def chain_src(sym, k):
     _, s = np.unique(sym, return_inverse=True); A = int(s.max()) + 1; ch = R.emp_chain(s, k, A); pi = R.chain_stationary(ch)
     return ("chain", ch, pi), R.chain_rate(ch, pi)
 
-# ------------------------------------------------------------------ out-of-family processes
+# ------------------------------------------------------------------ processes from classes absent from the training families
 def zeta_entropy(g, dmax=10 ** 7):
     """H(D) and E[D] for D ~ zeta(g) on {1,2,...} (numpy's Generator.zipf distribution)."""
     Z = zeta(g); H = 0.0
@@ -128,7 +127,14 @@ def map_src(kind, r, n=2_000_000):
     lam = logistic_lyapunov(r, n) if kind == "logistic" else sine_lyapunov(r, n)
     return (kind, r), max(lam, 0.0)
 
+SUBSTITUTIONS = {"tetranacci word": ("a", dict(a="ab", b="ac", c="ad", d="a")), "Pell word": ("a", dict(a="aab", b="a")),
+                 "Chacon word": ("a", dict(a="aaba", b="b")), "Mephisto waltz": ("a", dict(a="aab", b="bba")), "Cantor sequence": ("b", dict(a="aaa", b="bab"))}
+
 def automatic(name, length):
+    if name in SUBSTITUTIONS:
+        w, sub = SUBSTITUTIONS[name]
+        while len(w) < length: w = "".join(sub[c] for c in w)
+        return np.frombuffer(w[:length].encode("ascii"), np.uint8).astype(np.int64) - 97
     k = np.arange(length, dtype=np.int64)
     if name == "Thue-Morse": return np.array([bin(i).count("1") & 1 for i in k.tolist()], np.int64)
     if name == "Rudin-Shapiro": return np.array([bin(i & (i >> 1)).count("1") & 1 for i in k.tolist()], np.int64)
@@ -183,15 +189,15 @@ def draw(spec, n, rng):
         off = int(rng.integers(0, 50_000)); return automatic(spec[1], off + n)[off:]
     raise ValueError(kind)
 
-# ------------------------------------------------------------------ the evaluation suites
-def hmm_spec(rng, S, A, conc_T=(0.2, 1.5), conc_B=(0.2, 1.0), truth=(1024, 1000, 4000)):
+# ------------------------------------------------------------------ development, test and further sources
+def hmm_spec(rng, S, A, conc_T=(0.2, 1.5), conc_B=(0.2, 1.0), bounds=(1024, 1000, 4000)):
     T = rng.dirichlet(np.full(S, rng.uniform(*conc_T)), size=S); B = rng.dirichlet(np.full(A, rng.uniform(*conc_B)), size=S)
     T = 0.999 * T + 0.001 / S; B = 0.999 * B + 0.001 / A
-    h, gap, se = R.hmm_truth(T, B, np.random.default_rng(int(rng.integers(1 << 31))), *truth)
+    h, gap, se = R.hmm_rate(T, B, np.random.default_rng(int(rng.integers(1 << 31))), *bounds)
     return ("hmm", T, B), h, dict(gap=gap, se=se)
 
-def build_suite(which):
-    """Returns {name: (spec, h, group, info)}."""
+def build_sources(which):
+    """Dictionary of the sources, name: (definition, entropy rate, group, bounds)."""
     S = {}
     def add(name, spec_h, group, info=None): S[name] = (spec_h[0], spec_h[1], group, info or {})
     if which == "dev":
@@ -220,6 +226,32 @@ def build_suite(which):
         for r in (3.60, 3.70, 3.90, 4.00): add("logistic map r=%.2f" % r, map_src("logistic", r), "chaotic map")
         for r in (0.90, 0.95, 1.00): add("sine map r=%.2f" % r, map_src("sine", r), "chaotic map")
         for nm in ("Thue-Morse", "Fibonacci word"): add(nm, (("automatic", nm), 0.0), "automatic (zero entropy)")
+    elif which == "further":
+        for nm, book, k in (("Austen (Emma)", "austen-emma", 4), ("Milton", "milton-paradise", 3), ("Bryant", "bryant-stories", 2), ("Burgess", "burgess-busterbrown", 1)):
+            add("English %s chars, order %d" % (nm, k), chain_src(letters27(gutenberg(book)), k), "English text")
+        add("English Europarl chars, order 5", chain_src(alpha_text(europarl("english")), 5), "English text")
+        for lang, k in (("danish", 3), ("dutch", 4), ("portuguese", 2), ("swedish", 5)):
+            add("%s chars, order %d" % (lang.capitalize(), k), chain_src(alpha_text(europarl(lang)), k), "European languages")
+        kj = korean_jamo()
+        for k in (1, 3): add("Korean jamo, order %d" % k, chain_src(kj, k), "Korean jamo")
+        add("E. coli DNA, order 5", chain_src(dna("ecoli_NC_000913.fa"), 5), "DNA / protein")
+        add("B. subtilis DNA, order 2", chain_src(dna("bsub_NC_000964.fa"), 2), "DNA / protein")
+        for pkg, k in (("sympy", 2), ("mpmath", 3), ("torch", 4)): add("%s code, order %d" % (pkg, k), chain_src(code_chars(pkg), k), "source code")
+        bi = jsb(3, intervals=True)
+        for k in (1, 2): add("Bach bass intervals, order %d" % k, chain_src(bi, k), "music")
+        rng = np.random.default_rng(3041)
+        for i in range(4):
+            s, a = int(rng.integers(3, 9)), int(rng.integers(2, 13)); sp, h, info = hmm_spec(rng, s, a); add("HMM %d (%d states, %d symbols)" % (i + 1, s, a), (sp, h), "non-unifilar HMM", info)
+        for i in range(3):
+            s, a = int(rng.integers(15, 31)), int(rng.integers(3, 9)); sp, h, info = hmm_spec(rng, s, a, (0.03, 0.15), (0.05, 0.3)); add("large HMM %d (%d states, %d symbols)" % (i + 1, s, a), (sp, h), "large HMM", info)
+        add("semi-Markov, 2 symbols, zeta(2.5) runs", semimarkov(rng, 2, ("zeta", 2.5)), "semi-Markov / renewal")
+        add("semi-Markov, 3 symbols, zeta(2.8) runs", semimarkov(rng, 3, ("zeta", 2.8)), "semi-Markov / renewal")
+        add("semi-Markov, 5 symbols, zeta(2.7) runs", semimarkov(rng, 5, ("zeta", 2.7)), "semi-Markov / renewal")
+        add("semi-Markov, 4 symbols, Poisson(6) runs", semimarkov(rng, 4, ("pois", 6.0)), "semi-Markov / renewal")
+        add("renewal, zeta(2.6) gaps", renewal(2.6), "semi-Markov / renewal")
+        for r in (3.62, 3.68, 3.75, 3.85, 3.93, 3.99): add("logistic map r=%.2f" % r, map_src("logistic", r), "chaotic map")
+        for r in (0.89, 0.93, 0.98): add("sine map r=%.2f" % r, map_src("sine", r), "chaotic map")
+        for nm in SUBSTITUTIONS: add(nm, (("automatic", nm), 0.0), "automatic (zero entropy)")
     else:
         kjv = letters27(gutenberg("bible-kjv")); add("English KJV Bible chars, order 5", chain_src(kjv, 5), "English text")
         add("English Edgeworth chars, order 3", chain_src(letters27(gutenberg("edgeworth-parents")), 3), "English text")

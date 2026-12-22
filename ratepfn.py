@@ -1,4 +1,4 @@
-"""Inference API: Rate-PFN point estimate and split-conformal interval for one symbol sequence."""
+"""Rate-PFN: estimate of the entropy rate of a symbol sequence with a split-conformal interval."""
 import os, json, pickle, numpy as np
 import ratelib as R
 
@@ -15,7 +15,7 @@ class RatePFN:
 
     def predict(self, F, E, A, name="main"):
         F = np.atleast_2d(F); E = np.atleast_2d(E); A = np.atleast_1d(A).astype(float); inf = self.info.get(name, self.info["main"])
-        if name == "centre": p = np.median(E[:, self.cen], axis=1)
+        if name == "center": p = np.median(E[:, self.cen], axis=1)
         elif inf["target"] == "direct":
             X = np.c_[F if inf["fcols"] is None else F[:, inf["fcols"]], np.nan_to_num(E)]; p = self.models[name].predict(np.nan_to_num(X))
         else:

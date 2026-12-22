@@ -1,8 +1,8 @@
-"""Reference estimators NSB, Grassberger and Hilberg extrapolation on the test sequences and on the application sequences.
-Usage: python extra_baselines.py CACHEDIR RESULTSDIR
-Writes RESULTSDIR/predictions_test_extra_baselines.csv (orders k = 0..5 for NSB and Grassberger) and
-CACHEDIR/apps/extra_baselines.pkl (NSB k=3, Grassberger k=2 and Hilberg extrapolation on the application sequences)."""
-import os, sys, time, zlib, pickle, numpy as np, pandas as pd
+"""Reference estimators NSB, Grassberger and Hilberg extrapolation on the test sequences and on the sequences of the applications.
+Usage: python reference_estimators.py WORKDIR RESULTSDIR
+Writes RESULTSDIR/predictions_test_reference_estimators.csv (orders k = 0..5 for NSB and Grassberger) and
+WORKDIR/applications/reference_estimators.pkl (NSB k=3, Grassberger k=2 and Hilberg extrapolation in the applications)."""
+import os, sys, zlib, pickle, numpy as np, pandas as pd
 for v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"): os.environ[v] = "1"
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 from scipy.special import gammaln, digamma, polygamma
@@ -61,20 +61,19 @@ def extra(x):
 
 
 if __name__ == "__main__":
-    C, RD = sys.argv[1:3]; t0 = time.time()
+    C, RD = sys.argv[1:3]
     # ---------------------------------------------------------------- test sequences
     rows = []
-    for rc in pickle.load(open(os.path.join(C, "eval", "test.pkl"), "rb"))["recs"]:
+    for rc in pickle.load(open(os.path.join(C, "evaluation", "test.pkl"), "rb"))["recs"]:
         if rc.get("skipped"): continue
         hg, hn, A, xc = block_ests(np.asarray(rc["x"]))
         row = dict(source=rc["source"], n=rc["n"], rep=rc["rep"], h=rc["h"], A=A)
         for k in range(6): row["Grassberger k=%d" % k] = hg[k]; row["NSB k=%d" % k] = hn[k]
         row["Hilberg extrapolation"] = hilberg(xc, A); rows.append(row)
-    pd.DataFrame(rows).to_csv(os.path.join(RD, "predictions_test_extra_baselines.csv"), index=False)
-    print("test sequences", len(rows), "%.0fs" % (time.time() - t0), flush=True)
-    # ---------------------------------------------------------------- application sequences (same draws as apps.py)
-    import apps as AP
-    S = pickle.load(open(os.path.join(C, "eval", "test_suite.pkl"), "rb")); out = {}
+    pd.DataFrame(rows).to_csv(os.path.join(RD, "predictions_test_reference_estimators.csv"), index=False)
+    # ---------------------------------------------------------------- the sequences of applications.py
+    import applications as AP
+    S = pickle.load(open(os.path.join(C, "evaluation", "test_sources.pkl"), "rb")); out = {}
     rs = np.round(np.linspace(3.5, 4.0, 201), 6); rows = []
     for j, n in enumerate((1000, 10000)):
         for i, r in enumerate(rs):
@@ -95,12 +94,10 @@ if __name__ == "__main__":
     for nm in SW:
         x = SRC.draw(S[nm][0], 6000, rng); parts.append(x + off); off += int(x.max()) + 1
     seq = np.concatenate(parts)
-    out["switch"] = pd.DataFrame([dict(start=a, **extra(seq[a:a + 2000])) for a in range(0, len(seq) - 2000 + 1, 200)])
+    out["source_change"] = pd.DataFrame([dict(start=a, **extra(seq[a:a + 2000])) for a in range(0, len(seq) - 2000 + 1, 200)])
     rows = []
     for nm, s0 in AP.real_corpora().items():
-        _, s = np.unique(s0, return_inverse=True); rng = np.random.default_rng(zlib.crc32(nm.encode()))
-        for ex in range(3):
-            o = int(rng.integers(0, len(s) - 30000)); rows.append(dict(source=nm, excerpt=ex, **extra(s[o:o + 30000].astype(np.int64))))
-    out["realmap"] = pd.DataFrame(rows)
-    os.makedirs(os.path.join(C, "apps"), exist_ok=True); pickle.dump(out, open(os.path.join(C, "apps", "extra_baselines.pkl"), "wb"))
-    print("application sequences done", "%.0fs" % (time.time() - t0))
+        _, s = np.unique(s0, return_inverse=True)
+        for ex, o in enumerate(AP.excerpt_starts(len(s))): rows.append(dict(source=nm, excerpt=ex, **extra(s[o:o + 30000].astype(np.int64))))
+    out["raw_excerpts"] = pd.DataFrame(rows)
+    os.makedirs(os.path.join(C, "applications"), exist_ok=True); pickle.dump(out, open(os.path.join(C, "applications", "reference_estimators.pkl"), "wb"))

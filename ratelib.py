@@ -1,12 +1,10 @@
-"""Rate-PFN: estimation of the entropy rate (nats/symbol) of a stationary symbol sequence.
+"""Features, classical estimators and simulated processes for the entropy rate of a symbol sequence (nats per symbol).
 
-Contents
-  canon()                      relabel symbols by decreasing frequency (invariant input)
-  analyse(x, rng)              invariant summary tokens F and classical estimator bank E
-  bank estimators              block plug-in, CWJ, collision, KT/BIC, LZ78, LZ76, match length, zlib/bz2/lzma, PPMd
-  slow baselines               CTW (best of three leaf priors), Markov-BIC + per-context JVHW (official JVHW code)
-  task prior                   iid, Markov 1-3, unifilar HMM, periodic + noise, empirical sparse chains, non-unifilar HMM
-  exact / bracketed truths     stationary-chain formula; HMM upper/lower conditional-entropy bounds
+canon             relabels the symbols by decreasing frequency
+analyse           features F and the 17 classical estimates E of a sequence
+ctw_best          context-tree weighting
+markov_jvhw       Markov estimator with BIC order and JVHW entropies
+sample_process    a process of one of the eight training families, a sequence sampled from it and its entropy rate
 """
 import numpy as np, math, bisect, zlib, bz2, lzma, os
 from scipy.special import gammaln, logsumexp, digamma
@@ -17,7 +15,7 @@ _ZH = (len(zlib.compress(b"", 9)), len(bz2.compress(b"", 9)), len(lzma.compress(
 _PH = len(pyppmd.compress(b"", max_order=4))
 LN2 = math.log(2.0)
 
-# ------------------------------------------------------------------ helpers
+# ------------------------------------------------------------------ word counts and block entropies
 def canon(x):
     """Relabel symbols 0..A-1 by decreasing frequency (ties: first occurrence)."""
     x = np.asarray(x)
@@ -26,9 +24,11 @@ def canon(x):
     return rank[inv.ravel()].astype(np.int64)
 
 def fingerprint(c):
+    """Distinct positive counts and the number of words with each count."""
     c = c[c > 0]; v, m = np.unique(c, return_counts=True); return v.astype(np.int64), m.astype(np.float64)
 
 def h_ml(v, m, n):
+    """Plug-in entropy from a fingerprint."""
     p = v / n; return float(-(m * p * np.log(p)).sum())
 
 def h_cwj(v, m, n):
@@ -83,7 +83,7 @@ def match_rate(data, rng, m=400):
     return len(pos) / s
 
 def lz76_rate(data):
-    """Lempel-Ziv (1976) exhaustive-history phrase count c; rate c ln n / n (Kaspar-Schuster normalisation)."""
+    """Lempel-Ziv (1976) exhaustive-history phrase count c, rate c ln n / n (Kaspar and Schuster 1987)."""
     n = len(data); i = 0; c = 0
     while i < n:
         L = _longest_match(data, i, n - i) if i > 0 else 0
@@ -99,7 +99,7 @@ PPM_ORDERS = (2, 3, 4, 5, 6, 7, 8)
 def ppmd_rates(data, n, orders=PPM_ORDERS):
     return [max(len(pyppmd.compress(data, max_order=o)) - _PH, 1) * 8 * LN2 / n for o in orders]
 
-# ------------------------------------------------------------------ the invariant tokenizer and the classical bank
+# ------------------------------------------------------------------ features and the 17 classical estimates
 BASE = ["Plug-in order 1", "Plug-in order 2", "Plug-in order 3", "Plug-in order 4", "Plug-in order 5",
         "Markov-BIC plug-in", "Markov-BIC + CWJ", "CWJ order 3", "CWJ order 5", "KT mixture codelength",
         "LZ78", "LZ76", "Match length", "zlib", "bz2", "lzma", "PPMd"]
@@ -120,14 +120,14 @@ def _blocks(x, A, n, Kmax):
     return hp, hc, h2, dist, sing, ktrate, ktmix, ko
 
 def _core(x, rng):
-    """Reduced token set used for the learning-curve (prefix) tokens."""
+    """The 12 quantities that are followed over parts of the sequence in the learning-curve features."""
     n = len(x); A = int(x.max()) + 1
     hp, hc, h2, dist, sing, ktrate, ktmix, ko = _blocks(x, A, n, 6)
     data = to_bytes(x); pp = ppmd_rates(data, n, (3, 5))
     return np.r_[hp[:5], hc[ko], hc[3], ktmix, lz78_rate(x), comp_rates(data, n)[0], pp]
 
 def analyse(x, rng, prefix=True):
-    """x: 1-D integer array. Returns (F tokens, E classical estimates in nats/symbol)."""
+    """Features F and classical estimates E (nats per symbol) of the one-dimensional integer array x."""
     x = canon(x); n = len(x); A = int(x.max()) + 1
     hp, hc, h2, dist, sing, ktrate, ktmix, ko = _blocks(x, A, n, K)
     data = to_bytes(x); comp = comp_rates(data, n); pp = ppmd_rates(data, n)
@@ -145,23 +145,23 @@ def feature_names():
          ["KT order %d" % k for k in range(K)] + ["KT mixture", "BIC order", "LZ78", "LZ76", "match length", "zlib", "bz2", "lzma"] + \
          ["PPMd order %d" % o for o in PPM_ORDERS]
     core = ["plug-in h%d" % k for k in range(5)] + ["BIC-CWJ", "CWJ h3", "KT mixture", "LZ78", "zlib", "PPMd3", "PPMd5"]
-    return nm + ["dLC n vs n/2: " + c for c in core] + ["dLC n/2 vs n/4: " + c for c in core] + ["n/4: " + c for c in core]
+    return nm + ["change n/2 to n: " + c for c in core] + ["change n/4 to n/2: " + c for c in core] + ["n/4: " + c for c in core]
 
-GROUPS = {   # feature groups for ablation (indices filled by group_index())
+GROUPS = {   # feature groups, by the beginning of the feature names
     "block entropies": ("plug-in h", "CWJ h", "collision h", "log distinct", "singleton share"),
     "code lengths": ("KT ", "BIC order", "PPMd order"),
     "LZ / match / compressors": ("LZ78", "LZ76", "match length", "zlib", "bz2", "lzma"),
-    "learning curve": ("dLC", "n/4:"),
+    "learning curve": ("change", "n/4:"),
 }
 def group_index(names):
     out = {}
     for g, keys in GROUPS.items():
-        out[g] = [i for i, nm in enumerate(names) if any(nm.startswith(k) for k in keys) and not (g != "learning curve" and (nm.startswith("dLC") or nm.startswith("n/4:")))]
+        out[g] = [i for i, nm in enumerate(names) if any(nm.startswith(k) for k in keys) and not (g != "learning curve" and (nm.startswith("change") or nm.startswith("n/4:")))]
     return out
 
-# ------------------------------------------------------------------ slow baselines (evaluation only)
+# ------------------------------------------------------------------ CTW and JVHW
 def ctw_rate(x, D=6, alpha=0.5):
-    """Multi-alphabet context-tree weighting, Dirichlet(alpha) leaves, depth D; nats/symbol."""
+    """Context-tree weighting of depth D with Dirichlet(alpha) leaf estimators (nats per symbol)."""
     x = canon(x).tolist(); A = max(x) + 1; n = len(x); hA = A * alpha
     nodes = [dict() for _ in range(D + 1)]
     for t in range(D, n):
@@ -194,8 +194,8 @@ def _jvhw_coeff(order):
     return _JV[order - 1, 0][0]
 
 def jvhw_from_counts(cnt):
-    """JVHW entropy estimate (nats) from one count vector, following the authors' est_entro_JVHW code
-    (Jiao, Venkat, Han & Weissman 2015; GitHub EEthinker/JVHW_Entropy_Estimators), computed on the fingerprint."""
+    """Entropy estimate (nats) of Jiao, Venkat, Han and Weissman (2015) from a vector of counts, after the authors' public
+    implementation (https://github.com/EEthinker/JVHW_Entropy_Estimators)."""
     cnt = np.asarray(cnt); cnt = cnt[cnt > 0]; n = float(cnt.sum())
     order = min(4 + int(np.ceil(1.2 * np.log(n))), 22); coeff = _jvhw_coeff(order)
     v, m = fingerprint(cnt); f1 = m[v == 1].sum(); c_1 = 0.0
@@ -218,8 +218,7 @@ def jvhw_from_counts(cnt):
     return float((m * out).sum())
 
 def markov_jvhw(x, order=None):
-    """Conditional entropy with a JVHW estimate in every context (minimax-style Markov entropy-rate estimation in the
-    spirit of Han, Jiao, Lee, Weissman, Wu & Yu 2018); the order is chosen by BIC when not given."""
+    """Conditional entropy with a JVHW estimate in every context, as in Han et al. (2018). BIC chooses the order when it is not given."""
     x = canon(x); n = len(x); A = int(x.max()) + 1
     if order is None:
         hp, hc, h2, dist, sing, ktrate, ktmix, ko = _blocks(x, A, n, 6); order = ko
@@ -232,7 +231,7 @@ def markov_jvhw(x, order=None):
         h += tot[j] / N * jvhw_from_counts(cs[starts[j]:starts[j + 1]])
     return h
 
-# ------------------------------------------------------------------ task prior
+# ------------------------------------------------------------------ simulated processes
 def _rows(rng, S, A):
     conc = np.exp(rng.uniform(np.log(0.03), np.log(5))); P = rng.gamma(conc, size=(S, A)) + 1e-12
     if rng.random() < 0.5:
@@ -255,7 +254,7 @@ def _run(nxt, P, n, rng, burn=500):
     return np.array(out[burn:], dtype=np.int64)
 
 def sample_source(rng, kind):
-    """Unifilar sources: iid, order-k Markov chains, unifilar HMM. Returns (next-state table, emission rows, exact rate, A)."""
+    """Independent symbols, Markov chains or a unifilar hidden Markov model. Returns the next-state table, the emission probabilities, the entropy rate and A."""
     if kind == "uhmm":
         A = int(np.exp(rng.uniform(np.log(2), np.log(31)))); S = int(np.exp(rng.uniform(np.log(2), np.log(41)))); P = _rows(rng, S, A); nxt = rng.integers(0, S, size=(S, A))
     else:
@@ -274,7 +273,7 @@ def sample_periodic(rng, n):
     return x, h
 
 def emp_chain(x, k, A, beta=0.0):
-    """Order-k chain fitted to the circular sequence x; states = observed k-grams, edges = observed continuations."""
+    """Chain of order k fitted to the circular sequence x, with the observed contexts as states and the observed continuations as transitions."""
     x = np.asarray(x, np.int64); L = len(x); xx = np.r_[x, x[:k]]; ctx = np.zeros(L, np.int64)
     for j in range(k): ctx = ctx * A + xx[j:j + L]
     pair = ctx * A + xx[k:k + L]; up, pc = np.unique(pair, return_counts=True); src = up // A; sym = up % A
@@ -305,7 +304,7 @@ def chain_sample(ch, pi, n, rng, burn=300):
     return np.array(out[burn:], dtype=np.int64)
 
 def sample_emp(rng):
-    """Order-k chain fitted to a synthetic base sequence with >= 4 observations per context on average."""
+    """Sparse chain of order k fitted to a simulated base sequence with at least four occurrences of each context on average."""
     nxt, P, _, A = sample_source(rng, ["markov1", "markov2", "uhmm", "uhmm"][int(rng.integers(4))])
     L = int(np.exp(rng.uniform(np.log(3000), np.log(1e5)))); xb = _run(nxt, P, L, rng); _, xb = np.unique(xb, return_inverse=True); A = int(xb.max()) + 1
     k = int(rng.choice([2, 3, 4, 5, 6], p=[.15, .25, .25, .2, .15])); beta = 0.0 if rng.random() < 0.5 else float(np.exp(rng.uniform(np.log(0.05), np.log(1.0))))
@@ -315,7 +314,7 @@ def sample_emp(rng):
         k -= 1
     pi = chain_stationary(ch); return ch, pi, chain_rate(ch, pi), A, k
 
-# ---- non-unifilar HMMs
+# ------------------------------------------------------------------ non-unifilar hidden Markov models
 def nuhmm_source(rng, smax=10, amax=30, S=None, A=None):
     S = S or int(np.exp(rng.uniform(np.log(2), np.log(smax + 1)))); A = A or int(np.exp(rng.uniform(np.log(2), np.log(amax + 1))))
     aT = np.exp(rng.uniform(np.log(0.05), np.log(2.0))); aB = np.exp(rng.uniform(np.log(0.05), np.log(2.0)))
@@ -335,12 +334,12 @@ def hmm_sample(T, B, n, rng, burn=200):
         out[t] = bisect.bisect_left(cB[s], u[t][0]); s = bisect.bisect_left(cT[s], u[t][1])
     return np.array(out[burn:], dtype=np.int64)
 
-def hmm_truth(T, B, rng, M=128, t0=300, t1=1300):
-    """Monte-Carlo bracket of the entropy rate with M stationary chains (Cover & Thomas, Thm 4.5.1):
-    H(X_t | X_<t, S_0) <= h <= H(X_t | X_<t), averaged over t in [t0, t1). Returns (mid, half-gap, MC s.e.)."""
+def hmm_rate(T, B, rng, M=128, t0=300, t1=1300):
+    """Upper and lower bounds of the entropy rate from M stationary chains (Cover and Thomas 2006, Theorem 4.5.1),
+    H(X_t | X_<t, S_0) <= h <= H(X_t | X_<t), averaged over t in [t0, t1). Returns the midpoint, half the gap and the standard error."""
     S, A = B.shape; pi = hmm_stationary(T); cT = np.cumsum(T, 1); cT[:, -1] = 1; cB = np.cumsum(B, 1); cB[:, -1] = 1
     s = rng.choice(S, size=M, p=pi); up = np.tile(pi, (M, 1)); lo = np.zeros((M, S)); lo[np.arange(M), s] = 1.0
-    lu = np.zeros((t1 - t0, M)); ll = np.zeros((t1 - t0, M)); ar = np.arange(M)
+    lu = np.zeros((t1 - t0, M)); ll = np.zeros((t1 - t0, M))
     for t in range(t1):
         x = (rng.random(M)[:, None] > cB[s]).sum(1); x = np.minimum(x, A - 1); Bx = B[:, x].T
         pu = (up * Bx).sum(1); pl = (lo * Bx).sum(1)
@@ -350,15 +349,15 @@ def hmm_truth(T, B, rng, M=128, t0=300, t1=1300):
     U = lu.mean(); L = ll.mean(); se = lu.mean(0).std(ddof=1) / np.sqrt(M)
     return 0.5 * (U + L), 0.5 * (U - L), float(se)
 
-# ---- compositional (lexicon) processes, used in the comparison of training priors
-def lexicon_source(rng):
-    """Words over a letter alphabet, separated by a delimiter symbol 0. Vocabulary of distinct strings spelled by a sparse
-    letter chain; Zipf word frequencies; words i.i.d. or first-order Markov (mixture of the Zipf law and a sparse successor
-    law). Exact rate by Abramov's formula: h = H(W_t | W_{t-1}) / E[|W| + 1] under the stationary word chain."""
+# ------------------------------------------------------------------ compositional processes (the ninth family in the comparison of training priors)
+def compositional_source(rng):
+    """Words of a random vocabulary, separated by the symbol 0. A sparse chain of letters spells the words, and their frequencies
+    follow a power law. The words are independent or form a Markov chain of order one. The entropy rate per symbol is
+    h = H(W_t | W_{t-1}) / E[|W| + 1]."""
     A = int(np.exp(rng.uniform(np.log(3), np.log(60)))); V = int(np.exp(rng.uniform(np.log(8), np.log(3000))))
     P = _rows(rng, A, A); start = rng.dirichlet(np.full(A, 0.5)); mlen = rng.uniform(1.0, 7.0)
     cs = np.cumsum(start); cP = np.cumsum(P, 1); words, seen = [], set()
-    for _ in range(20):                                   # spell candidate words in vectorised batches, keep distinct strings
+    for _ in range(20):                                   # spell words until the vocabulary has V distinct ones
         m = 2 * (V - len(words)) + 8; L = 1 + rng.poisson(mlen, m); Lmax = int(L.max()); Wd = np.zeros((m, Lmax), np.int64)
         Wd[:, 0] = np.minimum(np.searchsorted(cs, rng.random(m) * cs[-1]), A - 1)
         for j in range(1, Lmax):
@@ -388,7 +387,7 @@ def lexicon_source(rng):
     h = Hc / float((pi * (lens + 1)).sum())
     return dict(words=words, f=f, T=T, A=A + 1), h
 
-def lexicon_sample(src, n, rng):
+def compositional_sample(src, n, rng):
     words, f, T = src["words"], src["f"], src["T"]; V = len(words); mlen = np.mean([len(w) for w in words]) + 1
     m = int(3 * n / mlen) + 50; idx = np.empty(m, np.int64)
     if T is None: idx[:] = rng.choice(V, m, p=f)
@@ -403,16 +402,17 @@ def lexicon_sample(src, n, rng):
 KINDS = ["iid", "markov1", "markov2", "markov3", "uhmm", "emp", "periodic", "nuhmm"]
 PK = np.array([.04, .12, .09, .06, .17, .24, .08, .20])
 
-def sample_task(rng, kind=None, n=None):
+def sample_process(rng, kind=None, n=None):
+    """Features, classical estimates, entropy rate and description of one simulated sequence."""
     kind = kind or KINDS[rng.choice(len(KINDS), p=PK)]; n = n or int(np.exp(rng.uniform(np.log(300), np.log(30000)))); meta = {}
     if kind == "periodic":
         x, h = sample_periodic(rng, n); A = len(np.unique(x))
-    elif kind == "lexicon":
-        src, h = lexicon_source(rng); x = lexicon_sample(src, n, rng); meta["V"] = len(src["words"]); meta["bigram"] = int(src["T"] is not None)
+    elif kind == "compositional":
+        src, h = compositional_source(rng); x = compositional_sample(src, n, rng); meta["V"] = len(src["words"]); meta["bigram"] = int(src["T"] is not None)
     elif kind == "emp":
         ch, pi, h, A, k = sample_emp(rng); x = chain_sample(ch, pi, n, rng); meta["order"] = k
     elif kind == "nuhmm":
-        T, B = nuhmm_source(rng); h, gap, se = hmm_truth(T, B, rng); meta.update(gap=gap, se=se, S=T.shape[0])
+        T, B = nuhmm_source(rng); h, gap, se = hmm_rate(T, B, rng); meta.update(gap=gap, se=se, S=T.shape[0])
         if gap > 0.02: return None
         x = hmm_sample(T, B, n, rng); A = B.shape[1]
     else:
@@ -421,11 +421,11 @@ def sample_task(rng, kind=None, n=None):
     if len(np.unique(x)) < 2: return None
     F, E = analyse(x, rng); return F, E, h, dict(kind=kind, A=int(len(np.unique(x))), n=n, **meta)
 
-def make_batch(seed, m, kind=None, n=None, log_every=0):
+def make_batch(seed, m, kind=None, n=None):
+    """Features, classical estimates, entropy rates and descriptions of m simulated sequences."""
     rng = np.random.default_rng(seed); Fs, Es, Hs, Ms = [], [], [], []
     while len(Hs) < m:
-        r = sample_task(rng, kind, n)
+        r = sample_process(rng, kind, n)
         if r is None: continue
         Fs.append(r[0]); Es.append(r[1]); Hs.append(r[2]); Ms.append(r[3])
-        if log_every and len(Hs) % log_every == 0: print("  seed %d: %d/%d" % (seed, len(Hs), m), flush=True)
     return np.array(Fs), np.array(Es), np.array(Hs), Ms

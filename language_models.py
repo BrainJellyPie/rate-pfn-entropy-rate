@@ -1,9 +1,9 @@
-"""Neural language-model baselines: a per-sequence GRU and a per-sequence causal transformer.
+"""GRU and Transformer language models trained on a single sequence.
 
-The estimate is the held-out cross-entropy (nats/symbol) on the last 20 % of the sequence after training on the first
-70 % with early stopping on the 10 % in between. This is how model loss is read as an estimate of the entropy rate.
+The estimate of the entropy rate is the average prediction loss (nats per symbol) on the last 20% of the sequence. The first 70%
+are used for training and the 10% in between to select the model with the lowest validation loss.
 """
-import math, time, numpy as np, torch, torch.nn as nn
+import numpy as np, torch, torch.nn as nn
 torch.set_num_threads(1)
 
 class GRULM(nn.Module):
@@ -42,24 +42,24 @@ def _eval_tf(model, warm, seq, ctx):
         tot += lp[t - (a + 1):].sum().item(); t = e
     return tot / len(seq)
 
-def lm_rate(x, kind="gru", seed=0, ctx=64, batch=32, max_steps=800, min_steps=100, epochs=40, eval_every=25, patience=6):
+def lm_rate(x, kind="gru", seed=0, ctx=64, batch=32, max_steps=20000, eval_every=25, patience=6, warmup=None):
     x = np.asarray(x); _, x = np.unique(x, return_inverse=True); A = int(x.max()) + 1; n = len(x)
     seq = torch.as_tensor(x, dtype=torch.long); a, b = int(0.7 * n), int(0.8 * n); tr, va, te = seq[:a], seq[a:b], seq[b:]
     torch.manual_seed(seed); rng = np.random.default_rng(seed)
     model = GRULM(A) if kind == "gru" else TinyTransformer(A, ctx=ctx)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3 if kind == "gru" else 1e-3, weight_decay=0.01)
-    c = min(ctx, len(tr) - 2); steps = int(np.clip(epochs * len(tr) / (batch * c), min_steps, max_steps))
-    best, best_state, bad = float("inf"), None, 0; t0 = time.time()
+    c = min(ctx, len(tr) - 2); steps = max_steps      # training ends when the validation loss stops improving
+    best, best_state, bad = float("inf"), None, 0
     for st in range(1, steps + 1):
         model.train(); idx = rng.integers(0, len(tr) - c - 1, batch); w = _windows(tr, c, idx)
         logits, _ = model(w[:, :-1]); loss = nn.functional.cross_entropy(logits.reshape(-1, A), w[:, 1:].reshape(-1))
         opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
         if st % eval_every == 0 or st == steps:
-            v = _eval_gru(model, tr, va) if kind == "gru" else _eval_tf(model, tr, va, ctx)
+            v = _eval_gru(model, tr if warmup is None else tr[-warmup:], va) if kind == "gru" else _eval_tf(model, tr, va, ctx)
             if v < best - 1e-4: best, bad = v, 0; best_state = {k: t.clone() for k, t in model.state_dict().items()}
             else: bad += 1
             if bad >= patience: break
     model.load_state_dict(best_state)
     warm = seq[:b]
     test = _eval_gru(model, warm, te) if kind == "gru" else _eval_tf(model, warm, te, ctx)
-    return dict(rate=test, val=best, steps=st, sec=time.time() - t0)
+    return dict(rate=test, val=best, steps=st)
